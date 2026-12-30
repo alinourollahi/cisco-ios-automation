@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sys
 import textwrap
 import warnings
@@ -220,7 +221,7 @@ def read_route(show, address, vrf, stage):
                 raise Undetermined("The route lookup returned an incomplete routing table label.")
             tables.append(table_label[1])
     if tables and tables != [vrf or "default"]:
-        raise Undetermined("The route lookup reported a different routing table.")
+        raise Undetermined("The router returned a different routing table. Check the VRF on the ingress interface.")
     if missing_route(output):
         return None
     headings = re.findall(r"(?m)^Routing entry for ([0-9.]+/[0-9]+)(?:, [^\n]+)?[ \t]*$", output)
@@ -313,7 +314,7 @@ def resolve_route(show, address, vrf, stage, *, connected_only=False):
         if len(interfaces) == 1 and not unresolved and interfaces[0].lower() == "null0":
             return dict(outcome, status="discard", candidate_interfaces=interfaces, reason="The route points to Null0.")
         if connected_only and route.protocol != "connected":
-            return dict(outcome, reason="The RIB cannot establish adjacency for the PBR next hop.")
+            return dict(outcome, reason="The routing table does not confirm that the policy next hop is directly reachable.")
         if len(interfaces) == 1 and not unresolved:
             if route.protocol == "connected" and route.prefix.prefixlen == 32:
                 return dict(outcome, candidate_interfaces=interfaces, reason="A connected host route cannot establish forwarding.")
@@ -335,7 +336,7 @@ def resolve_cef(show, address, stage):
         "candidate_interfaces": [], "reason": None,
     }
     output = show(f"show ip cef {address}", stage)
-    no_route = "No forwarding entry for the lookup address was found in the global CEF table."
+    no_route = f"No forwarding entry for {address} was found in the global CEF table."
     if CEF_NO_ROUTE.fullmatch(output.strip()):
         return dict(outcome, status="no_route", reason=no_route)
     lines = [line.strip() for line in output.splitlines() if line.strip()]
@@ -391,7 +392,7 @@ def infer_interface(show, source):
     step["matched_prefix"] = route["prefix"]
     if route["status"] == "resolved":
         return dict(step, status="inferred", src_intf=route["candidate_interfaces"][0])
-    return dict(step, reason=f"{route['reason']} Supply src_intf.")
+    return dict(step, reason=f"{route['reason']} Specify the ingress interface with --src-intf.")
 
 
 def same_interface(left, right):
@@ -410,7 +411,7 @@ def read_ip_interface(show, interface):
         raise Undetermined("The interface lookup did not report exactly one IPv4 interface.")
     reported, interface_state, protocol_state = headings[0]
     if not same_interface(interface, reported):
-        raise Undetermined("The router reported a different interface than requested.")
+        raise Undetermined("The router returned a different interface. Check the interface abbreviation.")
     is_up = interface_state.strip().lower() == "up" and bool(
         re.fullmatch(r"up(?: +\(connected\))?", protocol_state.strip(), re.IGNORECASE)
     )
@@ -642,7 +643,7 @@ class ACLMatcher:
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         header = ACL_HEADER.fullmatch(lines[0]) if lines else None
         if not header or header[2] != acl_name:
-            raise Undetermined("The router did not return the requested IPv4 ACL.")
+            raise Undetermined("The requested IPv4 ACL was missing or had an unexpected header.")
         extended = header[1].lower() == "extended"
         has_rules = False
         possible_actions = set()
@@ -666,7 +667,7 @@ class ACLMatcher:
             except ValueError:
                 match = None
             if match is None:
-                reason = "This rule may match, but it requires missing packet data or unsupported ACL syntax."
+                reason = "The packet details or supported ACL conditions are insufficient to decide whether this rule matches."
                 if direction == "inbound" or action not in {"permit", "deny"}:
                     return "undetermined", rule, sequence, reason
                 uncertain = uncertain or ("undetermined", rule, sequence, reason)
@@ -726,7 +727,7 @@ def interface_policy(show, interface, output):
         if len(policies) != 1 or not ACL_NAME.fullmatch(policies[0]):
             raise Undetermined("The ingress interface reported an ambiguous route map.")
         if named_policy and named_policy != policies[0]:
-            raise Undetermined("The interface and PBR table report different route maps.")
+            raise Undetermined("The interface and policy routing table disagree on which route map is active.")
         return policies[0]
     if state:
         raise Undetermined("The ingress interface reports PBR enabled but has no policy table entry.")
@@ -1107,7 +1108,7 @@ def read_nat_bindings(show, vrf, address, column):
     if len(lines) == 1 and count == 0:
         return []
     if not lines or not NAT_TABLE_HEADER.fullmatch(lines[0]):
-        raise Undetermined("The router did not return a scoped IPv4 NAT translation table.")
+        raise Undetermined("The router did not return a scoped IPv4 NAT translation table. Check the VRF and table header.")
     rows = lines[1:-1] if footer else lines[1:]
     if count is not None and len(rows) != count:
         raise Undetermined("The NAT translation table is incomplete.")
@@ -1330,7 +1331,7 @@ def destination_nat(show, rules, pools, packet, vrf, direction, evaluate_acl, re
     if not resolved:
         if cross_vrf_rule:
             result.update(rule=cross_vrf_rule.text, rule_type=cross_vrf_rule.kind)
-            raise Undetermined("The rule's destination may match, but its cross-VRF applicability is unresolved.")
+            raise Undetermined("The rule's destination may match, but its behavior across the two VRFs is unclear.")
         reason = (
             "No active reverse translation matches the packet."
             if unverified_reverse_rules else "No destination NAT rule matches the packet in this direction."
@@ -1506,7 +1507,7 @@ def source_nat(show, rules, pools, packet, forwarded, vrf, lookup_vrf, evaluate_
     if not relevant:
         if cross_vrf_rule:
             result.update(rule=cross_vrf_rule.text, rule_type=cross_vrf_rule.kind, routing_context_pending=True)
-            raise Undetermined("The outside-source rule may match, but its cross-VRF applicability is unresolved.")
+            raise Undetermined("The outside-source rule may match, but its behavior across the two VRFs is unclear.")
         result.update(status="no_match", reason="No source NAT rule matches the packet in this direction.")
         return forwarded
     if len(relevant) == 1:
@@ -1670,7 +1671,7 @@ def trace_outbound_nat(show, rules, pools, packet, vrf, evaluate_acl, result):
     try:
         role = interface_nat_role(show, output_interface)
         if role in {"enable", "hairpin", "nat64"}:
-            raise Undetermined("The selected egress interface uses a nonclassic NAT mode.")
+            raise Undetermined("The outgoing interface uses a NAT mode other than classic inside/outside NAT.")
     except Undetermined as error:
         for step in pending:
             step.update(status="undetermined", reason=str(error))
@@ -1724,12 +1725,12 @@ def trace_nat_and_forwarding(show, packet, interface_output, evaluate_acl, resul
                 dnat.update(rule=special.text, rule_type=special.kind)
             else:
                 dnat.update(rule_type="nat64")
-            raise Undetermined("The interface uses a NAT mode outside the supported IPv4 forwarding trace.")
+            raise Undetermined("This trace supports classic IPv4 inside/outside NAT only. Check the NAT mode on the ingress interface.")
         if role in {"enable", "hairpin"}:
             kind = "nvi" if role == "enable" else "hairpin"
             dnat.update(direction=kind, lookup_order="unverified")
             destination_nat(show, rules, pools, packet, vrf, kind, evaluate_acl, dnat)
-            raise Undetermined("The forwarding order for this NAT interface mode is unresolved.")
+            raise Undetermined("The script cannot determine the order of NAT and routing for this interface mode.")
         if role == "outside":
             dnat.update(direction="outside_to_inside", lookup_order="before_routing")
             routed_packet, lookup_vrf = destination_nat(
@@ -1775,7 +1776,7 @@ def trace_output_acl(show, packet, evaluate_acl, result):
         "acl": None, "sequence": None, "rule": None,
     }
     if status != "resolved" or packet is None:
-        return dict(step, reason="The trace could not establish a single egress interface and packet for the outbound ACL.")
+        return dict(step, reason="The outbound ACL cannot be evaluated until the outgoing interface and packet addresses are known.")
 
     snat = result["snat"]
     unknown_source = snat["status"] == "undetermined"
@@ -1981,6 +1982,41 @@ def trace_packet(show, packet, src_intf):
     return packet_trace_output(result, source_lookup, input_acl, output_acl)
 
 
+class SessionError(RuntimeError):
+    """A user-facing session failure with no raw SSH exception details."""
+
+
+def exception_chain(error):
+    """Follow wrapped transport exceptions without displaying their contents."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        yield error
+        error = error.__cause__ or error.__context__
+
+
+def trace_guidance(step, packet):
+    """Suggest checks for an inconclusive step without changing the decision."""
+    name = step["step"]
+    if name == "src_intf_lookup":
+        return "Use --src-intf with the actual ingress interface, for example --src-intf Gi0/0."
+    if name in {"input_acl", "output_acl"}:
+        if step.get("rule") and packet.protocol in PORT_PROTOCOLS:
+            if packet.destination_port is None:
+                return "Supply the destination port with --dport and retry the lookup."
+            if packet.source_port is None:
+                return "Supply --src-port if known and check the matching conditions in the ACL."
+        if name == "output_acl" and not step.get("packet"):
+            return "Resolve the earlier routing or NAT uncertainty before checking the outbound ACL."
+        return "Check the interface state, the assigned IPv4 ACL and any referenced object groups."
+    if name == "routing":
+        return "Check the route and each next hop in the indicated routing table, including equal-cost paths."
+    if name == "pbr":
+        return "Check the ingress route map, its match conditions and the reachability of its next hops."
+    if name in {"dnat", "snat"}:
+        return "Compare the NAT rules and active translations for this flow, including ports, interface roles and VRF."
+
+
 def query_router(connection, packet, src_intf, host):
     """Run the trace through a restricted command interface."""
     def show(command, stage):
@@ -1988,21 +2024,32 @@ def query_router(connection, packet, src_intf, host):
             raise Undetermined("The requested CLI command is outside the read-only packet trace.")
         try:
             output = connection.send_command(command, read_timeout=90, cmd_verify=True)
-        except Exception:
-            raise Undetermined(f"SSH read failed at {stage}.") from None
+        except Exception as error:
+            if any(isinstance(e, TimeoutError) or type(e).__name__ == "ReadTimeout"
+                   for e in exception_chain(error)):
+                raise Undetermined(f"Timed out waiting for '{command}'. Check router load and SSH connectivity.") from None
+            raise Undetermined(f"SSH read failed for '{command}'. Check the session and retry.") from None
         if not isinstance(output, str):
-            raise Undetermined(f"The router did not return CLI text for {stage}.")
+            raise Undetermined(f"The router did not return CLI text for '{command}'. Check the SSH session.")
         if CLI_PERMISSION_PATTERN.search(output):
-            raise Undetermined(f"The read-only account was denied access to {stage}.")
+            raise Undetermined(f"The read-only account was denied access to '{command}'. Check command authorization.")
         if command.startswith("show ip route ") and missing_route(output):
             return output
         if command.startswith("show ip cef ") and CEF_NO_ROUTE.fullmatch(output.strip()):
             return output
-        if re.search(r"(?m)^\s*%|--More--", output):
-            raise Undetermined(f"The router rejected the command or returned incomplete output for {stage}.")
+        if "--More--" in output:
+            raise Undetermined(f"Output for '{command}' is incomplete. Check that the session can disable paging.")
+        if re.search(r"(?m)^\s*%", output):
+            raise Undetermined(f"The router reported an error for '{command}'. Check CLI support and permissions.")
         return output
 
     trace = trace_packet(show, packet, src_intf)
+    for step in trace:
+        if step.get("status") == "undetermined":
+            hint = trace_guidance(step, packet)
+            reason = step.get("reason") or ""
+            if hint and "--src-intf" not in reason and "'show " not in reason:
+                step["next_step"] = hint
     trace[-1]["router"] = host
     return trace
 
@@ -2011,9 +2058,11 @@ def connect_router(host, username, port, ssh_agent):
     """Authenticate against a known SSH host without accepting new host keys."""
     try:
         from netmiko import ConnectHandler, NetmikoAuthenticationException, NetmikoTimeoutException
-        from paramiko import BadHostKeyException, SSHException
+        from netmiko.exceptions import ReadTimeout
+        from paramiko import AuthenticationException, BadHostKeyException, SSHException
+        from paramiko.ssh_exception import NoValidConnectionsError
     except ImportError:
-        raise RuntimeError('Install Netmiko with: python -m pip install "netmiko>=4.5,<5"') from None
+        raise SessionError('Could not load Netmiko or Paramiko. Check the active Python environment and run python -m pip install "netmiko>=4.5,<5"') from None
 
     password = None
     if not ssh_agent:
@@ -2022,9 +2071,9 @@ def connect_router(host, username, port, ssh_agent):
                 warnings.simplefilter("error", GetPassWarning)
                 password = getpass("SSH password: ")
         except (GetPassWarning, EOFError, OSError):
-            raise RuntimeError("Use an interactive terminal for password entry or use --ssh-agent.") from None
+            raise SessionError("Cannot read a hidden password here. Run in an interactive terminal or use --ssh-agent with a loaded key.") from None
         if not password:
-            raise RuntimeError("An SSH password is required unless using --ssh-agent.")
+            raise SessionError("The SSH password was empty. Enter a password at the prompt or use --ssh-agent.")
 
     try:
         return ConnectHandler(
@@ -2041,21 +2090,55 @@ def connect_router(host, username, port, ssh_agent):
             auth_timeout=20,
             banner_timeout=20,
         )
-    except NetmikoAuthenticationException:
-        raise RuntimeError("SSH authentication failed. Check the username and authentication method.") from None
-    except (NetmikoTimeoutException, SSHException) as error:
-        # Netmiko can wrap host key errors in a timeout exception.
-        if isinstance(error, BadHostKeyException) or isinstance(error.__context__, BadHostKeyException):
-            raise RuntimeError("SSH host key mismatch. Verify the router fingerprint independently.") from None
-        raise RuntimeError(
-            "SSH failed. Check the host, port, SSH settings and verified key in ~/.ssh/known_hosts."
-        ) from None
-    except Exception:
-        raise RuntimeError("Could not initialize the Cisco IOS SSH session.") from None
+    except Exception as error:
+        # Netmiko may report host key and network failures as the same timeout type.
+        causes = list(exception_chain(error))
+        for cause in list(causes):
+            if isinstance(cause, NoValidConnectionsError):
+                causes.extend(cause.errors.values())
+
+        def has(*types):
+            return any(isinstance(cause, types) for cause in causes)
+
+        target = f"{host} (SSH port {port})"
+        if has(BadHostKeyException):
+            message = (
+                "SSH host key mismatch. The router presented a different key from the saved one. "
+                "Stop and verify the fingerprint with the administrator before updating ~/.ssh/known_hosts."
+            )
+        elif any(isinstance(e, SSHException) and "not found in known_hosts" in str(e) for e in causes):
+            message = (
+                "Unknown SSH host key. No trusted key was loaded for this host and port. "
+                "Verify the fingerprint independently before saving it in ~/.ssh/known_hosts. "
+                f"To inspect the key, run ssh -p {port} -l USERNAME {host} with your SSH username."
+            )
+        elif has(socket.gaierror):
+            message = "Cannot resolve the router name. Check --host and DNS, or use its management IP."
+        elif has(ConnectionRefusedError):
+            message = "SSH connection refused. Check --ssh-port and whether the router accepts SSH connections."
+        elif has(NetmikoAuthenticationException, AuthenticationException) or any(
+            isinstance(e, SSHException) and "No authentication methods available" in str(e) for e in causes
+        ):
+            advice = ("Check --username and run ssh-add -l to confirm the intended key is loaded."
+                      if ssh_agent else "Check --username, the password and whether password login is allowed.")
+            message = "SSH authentication failed. " + advice
+        elif has(ReadTimeout):
+            message = "The router prompt did not appear in time. Check the login banner and terminal settings."
+        elif has(SSHException):
+            message = "SSH negotiation failed. Check the SSH service and compatible host key and encryption algorithms."
+        elif has(TimeoutError):
+            message = "SSH connection timed out. Check reachability, firewall rules and --ssh-port."
+        elif has(NetmikoTimeoutException, OSError):
+            message = "Cannot open the SSH connection. Check the management address, network route and --ssh-port."
+        else:
+            message = "Cannot start the IOS session. Check SSH access and the installed Netmiko version."
+        raise SessionError(f"{target}: {message}") from None
 
 
 def router_host(value):
     host = value.strip()
+    if "%" in host and not re.fullmatch(r"[a-fA-F0-9:.]+%[a-zA-Z0-9_.-]+", host):
+        raise ValueError("Invalid IPv6 scope.")
     if ":" in host:
         return str(IPv6Address(host))
     if re.fullmatch(r"[0-9.]+", host):
@@ -2065,8 +2148,19 @@ def router_host(value):
     return host
 
 
+class TraceParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Unknown arguments can include a password pasted on the command line.
+        if message.startswith("unrecognized arguments:"):
+            message = "Unexpected arguments. Use named options only. Enter passwords at the hidden prompt."
+        elif ": invalid int value:" in message:
+            message = message.split(": invalid int value:", 1)[0] + " requires a whole number."
+        safe = "".join(c if c.isprintable() else " " for c in message)
+        self.exit(2, f"Input error: {safe}\nRun {self.prog} --help for options and an example.\n")
+
+
 def parse_args(argv):
-    parser = argparse.ArgumentParser(
+    parser = TraceParser(
         description="Model an IPv4 packet path on one Cisco IOS router and print a step-by-step report.",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2085,7 +2179,7 @@ Exit codes: 0 completed (including deny or no route), 1 session error,
     parser.add_argument("--json", action="store_true", help="Print the full ordered trace as JSON")
     parser.add_argument("--no-color", action="store_true", help="Disable terminal colors")
     ssh = parser.add_argument_group("SSH connection")
-    ssh.add_argument("--host", type=router_host, required=True, help="Router hostname or management IP")
+    ssh.add_argument("--host", required=True, help="Router hostname or management IP")
     ssh.add_argument("-u", "--username", required=True, help="SSH username")
     ssh.add_argument("--ssh-port", type=int, default=22, help="SSH port (default: 22)")
     ssh.add_argument("--ssh-agent", action="store_true", help="Use an SSH agent instead of a password prompt")
@@ -2097,10 +2191,19 @@ Exit codes: 0 completed (including deny or no route), 1 session error,
     flow.add_argument("--dport", "--dst-port", type=int, help="TCP/UDP/SCTP destination port")
     flow.add_argument("--src-intf", help="Ingress interface, e.g. Gi0/0 (default: infer from global source CEF)")
     args = parser.parse_args(argv)
+    try:
+        args.host = router_host(args.host)
+    except ValueError:
+        parser.error("--host requires a hostname or management IP. Omit the URL scheme and use --ssh-port for the port.")
+    for option, address in (("--src-ip", args.src_ip), ("--dst-ip", args.dst_ip)):
+        try:
+            IPv4Address(address.strip())
+        except ValueError as error:
+            parser.error(f"{option} requires one IPv4 address, for example 192.0.2.10. {error}")
     if not 1 <= args.ssh_port <= 65535:
         parser.error("--ssh-port must be between 1 and 65535")
     if not args.username.strip() or not args.username.isprintable():
-        parser.error("Provide a nonempty SSH username without control characters")
+        parser.error("--username requires a nonempty SSH username without control characters.")
     if args.src_intf is not None:
         args.src_intf = args.src_intf.strip() or None
         if args.src_intf and not INTERFACE.fullmatch(args.src_intf):
@@ -2108,7 +2211,10 @@ Exit codes: 0 completed (including deny or no route), 1 session error,
     try:
         packet = packet_input(args.src_ip, args.dst_ip, args.protocol, args.dport, args.src_port)
     except ValueError as error:
-        parser.error(str(error))
+        message = str(error)
+        if message.startswith("Unknown IP protocol") or len(args.protocol) > 4000:
+            parser.error("Unknown IP protocol. Use --protocol with a name such as tcp, udp or icmp, or a number from 0 to 255.")
+        parser.error(message.replace("src_port", "--src-port").replace("dport", "--dport"))
     return args, packet
 
 
@@ -2196,6 +2302,8 @@ def step_details(step, provisional):
         yield "Packet", f"{pkt['protocol'].upper()} {src} -> {dst}"
     if step.get("reason") and step["status"] not in {"not_configured", "no_acl"}:
         yield "Reason", step["reason"]
+    if step.get("next_step"):
+        yield "Next step", step["next_step"]
 
 
 def format_trace(trace, packet, src_intf, *, color=False, width=76):
@@ -2236,9 +2344,15 @@ def main(argv=None):
         try:
             trace = query_router(connection, packet, args.src_intf, args.host)
         finally:
-            connection.disconnect()
-    except RuntimeError as error:
+            try:
+                connection.disconnect()
+            except Exception:
+                print("Warning: SSH cleanup failed. Check for an open session on the router.", file=sys.stderr)
+    except (SessionError, Undetermined) as error:
         print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except Exception:
+        print("Error: Could not interpret the router response. Check IOS output and command permissions.", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(trace, indent=2))
@@ -2253,4 +2367,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
+        print("\nInterrupted. The trace did not finish.", file=sys.stderr)
         sys.exit(130)
