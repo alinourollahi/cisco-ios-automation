@@ -1,14 +1,23 @@
-# cisco-ios-automation
+# Cisco IOS and IOS XE Automation with Python
 
 This repository contains Python scripts for automating configuration and troubleshooting tasks on Cisco IOS and IOS XE devices.
 
 ---
 
-## Script: check_cisco_packet_path.py
+## Cisco IPv4 Packet Flow and Path Analysis
 
 [check_cisco_packet_path.py](check_cisco_packet_path.py) shows how a single router would handle an IPv4 packet. It identifies the matching access control list (ACL) rule, any address or port translations, and the next hop and outgoing interface when the router provides enough information.
 
 The script connects over SSH and uses read-only `show` commands. It sends no test traffic and makes no configuration changes. A `permit` decision applies to the modeled path on this router only. It does not confirm end-to-end connectivity or the return path.
+
+### Use Cases
+
+- Check whether a Cisco router would [permit HTTPS traffic](#1-https-permitted) or block it.
+- Identify [which ACL rule denies SSH traffic](#2-ssh-denied-by-the-inbound-acl) and its sequence number.
+- Troubleshoot [static NAT port forwarding](#3-static-port-forwarding) by comparing the original and translated IP addresses and ports.
+- Find the next hop and outgoing interface, or check why [no route matches the destination](#4-no-route-to-the-destination).
+- Check whether a policy-based routing (PBR) route map selects the next hop.
+- Simulate packet forwarding without sending test traffic.
 
 ### Order of operations
 
