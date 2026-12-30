@@ -3,7 +3,7 @@
 
 Requires Python 3.10+ and Netmiko 4.5 or later in the 4.x series.
 Install with python -m pip install "netmiko>=4.5,<5" and run with --help.
-The ordered JSON trace describes the modeled path, not a live packet capture.
+The terminal report and optional --json trace describe the modeled path.
 It can include router names, IP addresses, ACL entries, and translation rules.
 """
 
@@ -14,8 +14,11 @@ from functools import cache
 from getpass import GetPassWarning, getpass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address
 import json
+import os
 import re
+import shutil
 import sys
+import textwrap
 import warnings
 
 
@@ -2064,7 +2067,7 @@ def router_host(value):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Model an IPv4 packet path on one Cisco IOS router and print the ordered trace as JSON.",
+        description="Model an IPv4 packet path on one Cisco IOS router and print a step-by-step report.",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Example:
@@ -2074,10 +2077,13 @@ Use a read-only account authorized for the required show commands, including
 filtered running configuration. Verify the router's SSH host key and add it
 to ~/.ssh/known_hosts before connecting. No enable password is requested.
 The trace evaluates one router only. No test packets are sent.
+Use --json for automation. Redirected output is always free of color codes.
 
 Exit codes: 0 completed (including deny or no route), 1 session error,
 2 invalid arguments, 3 undetermined decision, 130 interrupted.""",
     )
+    parser.add_argument("--json", action="store_true", help="Print the full ordered trace as JSON")
+    parser.add_argument("--no-color", action="store_true", help="Disable terminal colors")
     ssh = parser.add_argument_group("SSH connection")
     ssh.add_argument("--host", type=router_host, required=True, help="Router hostname or management IP")
     ssh.add_argument("-u", "--username", required=True, help="SSH username")
@@ -2106,6 +2112,123 @@ Exit codes: 0 completed (including deny or no route), 1 session error,
     return args, packet
 
 
+STEP_TITLES = {
+    "src_intf_lookup": "Ingress lookup (CEF)",
+    "input_acl": "Inbound ACL",
+    "dnat": "Destination NAT",
+    "snat": "Source NAT",
+    "pbr": "Policy-based routing",
+    "routing": "Routing",
+    "output_acl": "Outbound ACL",
+}
+
+
+def terminal_color():
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        mode = ctypes.c_uint()
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdout.fileno()))
+        # Only emit ANSI sequences when virtual terminal processing is enabled.
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)) and mode.value & 4)
+    return True
+
+
+def status_label(status, color):
+    label = status.replace("_", " ").upper()
+    if not color:
+        return label
+    if status in {"deny", "discard", "no_route"}:
+        code = 31
+    elif status in {"undetermined", "predicted", "fallback", "route_map_deny"}:
+        code = 33
+    elif status in {"permit", "resolved", "applied", "translated"}:
+        code = 32
+    else:
+        code = 36
+    return f"\033[1;{code}m{label}\033[0m"
+
+
+def endpoint(ip, port):
+    address = str(ip) if ip is not None else "unknown"
+    return f"{address}:{port}" if port is not None else address
+
+
+def step_details(step, provisional):
+    """Select the fields that explain a decision without repeating the packet header."""
+    name = step["step"]
+    if name in {"dnat", "snat"}:
+        field = "destination" if name == "dnat" else "source"
+        if f"translated_{field}_ip" in step:
+            for label, kind in (("Original", "original"), ("Translated", "translated")):
+                prefix = f"{kind}_{field}"
+                port = step.get(f"{prefix}_port")
+                address = endpoint(step[f"{prefix}_ip"], port)
+                if f"{prefix}_port" in step and port is None:
+                    address += " (port unknown)"
+                yield label, address
+        for candidate in step.get("candidates", []):
+            yield "Candidate", f"{candidate['selector_status']} - {candidate['rule']}"
+    for key, label in (
+        ("src_intf", "Ingress"), ("acl", "ACL"), ("route_map", "Route map"),
+        ("sequence", "Sequence"), ("matched_acl", "Matched ACL"), ("rule", "Rule"),
+        ("pool", "Pool"), ("interface", "Interface"), ("direction", "Direction"),
+        ("candidate_source_ip", "Candidate IP"), ("evidence", "Evidence"),
+        ("set_action", "Action"), ("method", "Method"), ("vrf", "VRF"),
+        ("lookup_source", "Lookup source"), ("lookup_ip", "Lookup IP"),
+        ("matched_prefix", "Prefix"), ("next_hop", "Next hop"),
+    ):
+        if step.get(key) is not None:
+            yield label, step[key]
+    if step.get("candidate_interfaces"):
+        yield "Possible exits", ", ".join(step["candidate_interfaces"])
+    if name == "routing" and step.get("output_intf"):
+        yield "Egress", step["output_intf"] + (" (provisional)" if provisional else "")
+    if step.get("source_port_assumed_generic"):
+        yield "Source port", "Assumed generic"
+    if step.get("packet") and step["status"] != "no_acl":
+        pkt = step["packet"]
+        src = endpoint(pkt["src_ip"], pkt.get("src_port"))
+        dst = endpoint(pkt["dst_ip"], pkt.get("dport"))
+        yield "Packet", f"{pkt['protocol'].upper()} {src} -> {dst}"
+    if step.get("reason") and step["status"] not in {"not_configured", "no_acl"}:
+        yield "Reason", step["reason"]
+
+
+def format_trace(trace, packet, src_intf, *, color=False, width=76):
+    result = trace[-1]
+    width = max(50, min(width, 80))
+    divider = "=" * width
+    lines = ["Cisco IPv4 Packet Path Analysis", divider]
+
+    def detail(label, value, indent=""):
+        # Device output may contain control characters, including terminal escapes.
+        safe = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(value))
+        prefix = f"{indent}{label:<14} : "
+        lines.append(textwrap.fill(safe, width, initial_indent=prefix,
+                                   subsequent_indent=" " * len(prefix), break_on_hyphens=False))
+
+    protocol = next((k for k, v in PROTOCOLS.items() if v == packet.protocol), str(packet.protocol))
+    detail("Router", result["router"])
+    detail("Source", endpoint(packet.source, packet.source_port))
+    detail("Destination", endpoint(packet.destination, packet.destination_port))
+    detail("Protocol", protocol.upper())
+    if src_intf:
+        detail("Ingress", src_intf)
+    lines.append(divider)
+    for number, step in enumerate(trace[:-1], 1):
+        title = f"[{number}] {STEP_TITLES[step['step']]}"
+        label = status_label(step["status"], color)
+        lines.extend(["", f"{title:<{width - 16}}{label}"])
+        for key, value in step_details(step, result["output_intf_provisional"]):
+            detail(key, value, "    ")
+    lines.extend(["", divider, f"FINAL DECISION : {status_label(result['decision'], color)}", divider])
+    return "\n".join(lines)
+
+
 def main(argv=None):
     args, packet = parse_args(argv)
     try:
@@ -2117,7 +2240,12 @@ def main(argv=None):
     except RuntimeError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
-    print(json.dumps(trace, indent=2))
+    if args.json:
+        print(json.dumps(trace, indent=2))
+    else:
+        color = not args.no_color and terminal_color()
+        width = shutil.get_terminal_size().columns if sys.stdout.isatty() else 76
+        print(format_trace(trace, packet, args.src_intf, color=color, width=width))
     return 3 if trace[-1]["decision"] == "undetermined" else 0
 
 
